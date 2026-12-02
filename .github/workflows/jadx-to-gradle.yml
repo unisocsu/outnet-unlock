@@ -40,8 +40,11 @@ jobs:
           curl --fail --location --silent --show-error \
             --connect-timeout 20 --max-time 600 --max-filesize 524288000 \
             "$APK_URL" -o app.apk
-          if ! file app.apk | grep -q 'Zip archive'; then
-            echo "The downloaded file does not look like an APK/ZIP archive."
+          # APKs are ZIP containers, but the 'file' utility may label them
+          # as "Android package (APK)" rather than "Zip archive".
+          if ! unzip -tq app.apk >/dev/null 2>&1; then
+            echo "The downloaded file is not a valid APK/ZIP archive."
+            file app.apk || true
             exit 1
           fi
 
