@@ -40,8 +40,6 @@ jobs:
           curl --fail --location --silent --show-error \
             --connect-timeout 20 --max-time 600 --max-filesize 524288000 \
             "$APK_URL" -o app.apk
-          # APKs are ZIP containers, but the 'file' utility may label them
-          # as "Android package (APK)" rather than "Zip archive".
           if ! unzip -tq app.apk >/dev/null 2>&1; then
             echo "The downloaded file is not a valid APK/ZIP archive."
             file app.apk || true
@@ -60,10 +58,20 @@ jobs:
           chmod +x jadx/bin/jadx
           echo "$GITHUB_WORKSPACE/jadx/bin" >> "$GITHUB_PATH"
 
-      - name: Decompile APK
+      - name: Decompile APK (keep partial output on recoverable errors)
         run: |
-          set -euo pipefail
-          jadx --show-bad-code -d decompiled app.apk
+          set -uo pipefail
+          set +e
+          jadx --show-bad-code -d decompiled app.apk 2>&1 | tee jadx.log
+          JADX_STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$JADX_STATUS" -ne 0 ]; then
+            echo "::warning::JADX returned exit code $JADX_STATUS. Checking whether it produced usable partial output."
+          fi
+          if [ ! -d decompiled/sources ] && [ ! -d decompiled/resources ]; then
+            echo "JADX did not produce source or resource output."
+            exit 1
+          fi
 
       - name: Assemble Gradle project
         env:
@@ -143,6 +151,7 @@ jobs:
           PY
           cp app.apk gradle-project/original.apk
           cp -r decompiled gradle-project/jadx-output
+          cp jadx.log gradle-project/jadx.log
           cd gradle-project
           zip -qr "../${PROJECT_NAME:-recovered-app}-gradle-project.zip" .
 
