@@ -1,0 +1,152 @@
+name: JADX APK to Gradle Project
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "Direct HTTPS download URL of an APK you own or are authorized to inspect"
+        required: true
+        type: string
+      project_name:
+        description: "Output project name"
+        required: false
+        default: "recovered-app"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate input and download APK
+        env:
+          APK_URL: ${{ inputs.apk_url }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          url = os.environ["APK_URL"].strip()
+          parsed = urlparse(url)
+          if parsed.scheme != "https" or not parsed.netloc:
+              raise SystemExit("Only a valid HTTPS download URL is accepted.")
+          PY
+          curl --fail --location --silent --show-error \
+            --connect-timeout 20 --max-time 600 --max-filesize 524288000 \
+            "$APK_URL" -o app.apk
+          if ! file app.apk | grep -q 'Zip archive'; then
+            echo "The downloaded file does not look like an APK/ZIP archive."
+            exit 1
+          fi
+
+      - name: Install JADX
+        run: |
+          set -euo pipefail
+          JADX_VERSION="1.5.3"
+          curl --fail --location --silent --show-error \
+            "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip" \
+            -o jadx.zip
+          mkdir jadx
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+          echo "$GITHUB_WORKSPACE/jadx/bin" >> "$GITHUB_PATH"
+
+      - name: Decompile APK
+        run: |
+          set -euo pipefail
+          jadx --show-bad-code -d decompiled app.apk
+
+      - name: Assemble Gradle project
+        env:
+          PROJECT_NAME: ${{ inputs.project_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, shutil, xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          name = re.sub(r"[^A-Za-z0-9_-]", "-", os.environ.get("PROJECT_NAME", "recovered-app")).strip("-_") or "recovered-app"
+          root = Path("gradle-project")
+          app = root / "app"
+          src = app / "src/main"
+          java_dir = src / "java"
+          res_dir = src / "res"
+          assets_dir = src / "assets"
+          java_dir.mkdir(parents=True, exist_ok=True)
+          (app / "libs").mkdir(parents=True, exist_ok=True)
+
+          decompiled = Path("decompiled")
+          sources = decompiled / "sources"
+          resources = decompiled / "resources"
+
+          if sources.exists():
+              shutil.copytree(sources, java_dir, dirs_exist_ok=True)
+          if resources.exists():
+              manifest = resources / "AndroidManifest.xml"
+              if manifest.exists():
+                  shutil.copy2(manifest, src / "AndroidManifest.xml")
+              if (resources / "res").exists():
+                  shutil.copytree(resources / "res", res_dir, dirs_exist_ok=True)
+              if (resources / "assets").exists():
+                  shutil.copytree(resources / "assets", assets_dir, dirs_exist_ok=True)
+
+          package_name = "recovered.app"
+          manifest_path = src / "AndroidManifest.xml"
+          if manifest_path.exists():
+              try:
+                  package_name = ET.parse(manifest_path).getroot().attrib.get("package", package_name)
+              except Exception:
+                  pass
+          if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*", package_name):
+              package_name = "recovered.app"
+
+          (root / "settings.gradle").write_text(
+              "pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\n"
+              "dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }\n"
+              f'rootProject.name = "{name}"\ninclude(":app")\n', encoding="utf-8")
+          (root / "build.gradle").write_text(
+              'plugins { id "com.android.application" version "8.7.3" apply false }\n', encoding="utf-8")
+          (app / "build.gradle").write_text(
+              "plugins { id 'com.android.application' }\n\n"
+              "android {\n"
+              f"    namespace '{package_name}'\n"
+              "    compileSdk 35\n"
+              "    defaultConfig {\n"
+              f"        applicationId '{package_name}'\n"
+              "        minSdk 21\n"
+              "        targetSdk 28\n"
+              "        versionCode 1\n"
+              "        versionName '1.0-recovered'\n"
+              "    }\n"
+              "}\n", encoding="utf-8")
+
+          (root / "README.md").write_text(
+              f"# {name}\n\n"
+              "This is a reconstructed project generated from an APK using JADX.\n\n"
+              "## Important limitations\n"
+              "- JADX decompiles bytecode; it does not recover the original source code or original Gradle files.\n"
+              "- Decompiled Java may require manual fixes and dependencies before it compiles.\n"
+              "- The generated Gradle files are a starter template, not the original build configuration.\n"
+              "- Review the manifest, resources, SDK levels, signing setup, and dependencies.\n"
+              "- Native libraries and some protected/obfuscated code may not be reconstructed.\n\n"
+              "Open this folder in Android Studio and resolve build errors/dependencies manually.\n",
+              encoding="utf-8")
+          PY
+          cp app.apk gradle-project/original.apk
+          cp -r decompiled gradle-project/jadx-output
+          cd gradle-project
+          zip -qr "../${PROJECT_NAME:-recovered-app}-gradle-project.zip" .
+
+      - name: Upload reconstructed project
+        uses: actions/upload-artifact@v4
+        with:
+          name: jadx-gradle-project
+          path: "*-gradle-project.zip"
+          if-no-files-found: error
+          retention-days: 7
